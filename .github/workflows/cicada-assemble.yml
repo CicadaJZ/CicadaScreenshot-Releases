@@ -43,17 +43,29 @@ jobs:
             echo "$3  $4" | sha256sum -c -
           }
           assemble() {
-            local name="$1" old patch result size
-            read -r old patch result size < <(jq -r --arg n "$name" '.[$n] | @tsv' <<< "$FILES" | tr '\t' ' ')
+            local name="$1" old patch result size chunks hash i
+            local -a pieces
+            read -r old patch result size chunks < <(jq -r --arg n "$name" '.[$n] | @tsv' <<< "$FILES" | tr '\t' ' ')
             for hash in "$old" "$patch" "$result"; do [[ "$hash" =~ ^[a-f0-9]{64}$ ]]; done
             [[ "$size" =~ ^[0-9]{1,10}$ && "$size" -le 1073741824 ]]
             fetch_asset base.json "$name" "$old" "$name.base"
-            fetch_asset draft.json "transfer-$patch.zst" "$patch" "$name.zst"
+            IFS=, read -ra pieces <<< "${chunks:-$patch}"
+            [[ ${#pieces[@]} -ge 1 && ${#pieces[@]} -le 7 ]]
+            : > "$name.zst"
+            for i in "${!pieces[@]}"; do
+              hash=${pieces[$i]}
+              [[ "$hash" =~ ^[a-f0-9]{64}$ ]]
+              fetch_asset draft.json "transfer-$hash.zst" "$hash" "$name.part"
+              cat "$name.part" >> "$name.zst"
+            done
+            echo "$patch  $name.zst" | sha256sum -c -
             (ulimit -f 1048576; zstd -q -d --long=29 --patch-from="$name.base" "$name.zst" -o "$name")
             [[ $(stat -c %s "$name") == "$size" ]]
             echo "$result  $name" | sha256sum -c -
-            gh api "$api/$DRAFT" | jq -e --arg n "$name" --arg part "transfer-$patch.zst" \
-              '.draft and (.prerelease|not) and any(.assets[]; .name == $part) and all(.assets[]; .name != $n)' >/dev/null
+            gh api "$api/$DRAFT" | jq -e --arg n "$name" --arg chunks "${chunks:-$patch}" \
+              '.draft and (.prerelease|not) and all(.assets[]; .name != $n) and
+               ([.assets[] | select(.state == "uploaded") | .name] as $names |
+               all($chunks | split(",")[]; . as $hash | ($names | index("transfer-" + $hash + ".zst")) != null))' >/dev/null
             gh api -X POST "https://uploads.github.com/$api/$DRAFT/assets?name=$name" \
               -H 'Content-Type: application/octet-stream' --input "$name" \
               | jq -e --arg sha "sha256:$result" '.state == "uploaded" and .digest == $sha'
